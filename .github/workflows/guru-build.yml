@@ -1,0 +1,251 @@
+name: Build Guru AI APK
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/guru-build.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create Android source project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p guru-project
+          cd guru-project
+          mkdir -p "app"
+          cat > 'app/build.gradle' <<'GURU_EOF'
+          plugins { id 'com.android.application' }
+          android {
+           namespace 'com.framecraft.guruai'
+           compileSdk 35
+           defaultConfig { applicationId 'com.framecraft.guruai'; minSdk 31; targetSdk 35; versionCode 1; versionName '0.1' }
+          }
+          GURU_EOF
+          mkdir -p "app/src/main"
+          cat > 'app/src/main/AndroidManifest.xml' <<'GURU_EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+           <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+           <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+           <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+           <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+           <queries>
+             <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+             <intent><action android:name="android.speech.RecognitionService"/></intent>
+             <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+           </queries>
+           <application android:label="Guru AI Free" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:allowBackup="false">
+            <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop">
+              <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+            </activity>
+            <service android:name=".VoiceService" android:exported="false" android:foregroundServiceType="microphone"/>
+            <service android:name=".ControlService" android:label="Guru AI – Screen controls" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE" android:exported="true">
+              <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+              <meta-data android:name="android.accessibilityservice" android:resource="@xml/accessibility"/>
+            </service>
+           </application>
+          </manifest>
+          GURU_EOF
+          mkdir -p "app/src/main/java/com/framecraft/guruai"
+          cat > 'app/src/main/java/com/framecraft/guruai/ControlService.java' <<'GURU_EOF'
+          package com.framecraft.guruai;
+          import android.accessibilityservice.AccessibilityService;
+          import android.accessibilityservice.GestureDescription;
+          import android.content.Intent;
+          import android.graphics.Path;
+          import android.graphics.PixelFormat;
+          import android.graphics.drawable.GradientDrawable;
+          import android.view.*;
+          import android.view.accessibility.*;
+          import android.widget.Button;
+          
+          public class ControlService extends AccessibilityService {
+           static ControlService current;
+           WindowManager wm; Button mic;
+           @Override protected void onServiceConnected(){super.onServiceConnected();current=this;wm=(WindowManager)getSystemService(WINDOW_SERVICE);
+            mic=new Button(this);mic.setText("🎙");mic.setContentDescription("Guru AI microphone");mic.setTextSize(25);
+            GradientDrawable bg=new GradientDrawable();bg.setColor(0xff163b75);bg.setCornerRadius(80);mic.setBackground(bg);mic.setTextColor(-1);
+            int size=(int)(58*getResources().getDisplayMetrics().density);
+            WindowManager.LayoutParams p=new WindowManager.LayoutParams(size,size,WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,PixelFormat.TRANSLUCENT);
+            p.gravity=Gravity.END|Gravity.CENTER_VERTICAL;p.x=12;
+            try{wm.addView(mic,p);}catch(Exception e){mic=null;}
+            if(mic!=null)mic.setOnClickListener(v->{if(VoiceService.current!=null){VoiceService.current.manual();return;}Intent i=new Intent(this,MainActivity.class).putExtra("listen",true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_SINGLE_TOP);startActivity(i);});
+           }
+           boolean swipe(boolean down){int w=getResources().getDisplayMetrics().widthPixels,h=getResources().getDisplayMetrics().heightPixels;Path path=new Path();path.moveTo(w/2f,h*(down?.75f:.3f));path.lineTo(w/2f,h*(down?.3f:.75f));return dispatchGesture(new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(path,0,350)).build(),null,null);}
+           boolean click(String label){AccessibilityNodeInfo root=getRootInActiveWindow();if(root==null)return false;for(AccessibilityNodeInfo node:root.findAccessibilityNodeInfosByText(label)){CharSequence t=node.getText();CharSequence d=node.getContentDescription();if(node.isVisibleToUser()&&((t!=null&&label.equalsIgnoreCase(t.toString().trim()))||(d!=null&&label.equalsIgnoreCase(d.toString().trim())))){if(node.isClickable()&&node.performAction(AccessibilityNodeInfo.ACTION_CLICK))return true;}}return false;}
+           @Override public void onAccessibilityEvent(AccessibilityEvent event){}
+           @Override public void onInterrupt(){}
+           @Override public void onDestroy(){if(mic!=null)try{wm.removeView(mic);}catch(Exception ignored){}current=null;super.onDestroy();}
+          }
+          GURU_EOF
+          mkdir -p "app/src/main/java/com/framecraft/guruai"
+          cat > 'app/src/main/java/com/framecraft/guruai/MainActivity.java' <<'GURU_EOF'
+          package com.framecraft.guruai;
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.view.*;
+          import android.widget.*;
+          
+          public class MainActivity extends Activity {
+           static final String LISTEN="com.framecraft.guruai.LISTEN", WAKE="com.framecraft.guruai.WAKE", STOP="com.framecraft.guruai.STOP";
+           String pending;
+           TextView status;
+           @Override public void onCreate(Bundle b){super.onCreate(b); show(); if(getIntent().getBooleanExtra("listen",false)) start(LISTEN);}
+           @Override protected void onNewIntent(Intent i){super.onNewIntent(i);setIntent(i);if(i.getBooleanExtra("listen",false))start(LISTEN);}
+           void show(){
+            LinearLayout l=new LinearLayout(this);l.setOrientation(1);l.setPadding(32,64,32,32);l.setBackgroundColor(Color.rgb(245,248,253));
+            TextView title=new TextView(this);title.setText("Guru AI");title.setTextSize(34);title.setTextColor(0xff163b75);l.addView(title);
+            TextView desc=new TextView(this);desc.setText("বাংলা • English\nআপনার ফোন, আপনার নিয়ন্ত্রণ।\nChoose a recognition language below.");desc.setTextSize(17);l.addView(desc);
+            Spinner langs=new Spinner(this);langs.setAdapter(new ArrayAdapter<String>(this,android.R.layout.simple_spinner_dropdown_item,new String[]{"বাংলা (ভারত)","English (India)"}));
+            langs.setSelection(getSharedPreferences("prefs",0).getString("lang","bn-IN").equals("en-IN")?1:0);l.addView(langs);
+            langs.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){public void onItemSelected(AdapterView<?> p,View v,int n,long id){getSharedPreferences("prefs",0).edit().putString("lang",n==0?"bn-IN":"en-IN").apply();}public void onNothingSelected(AdapterView<?> p){}});
+            button(l,"🎙 এখন বলুন / Speak now",()->start(LISTEN));
+            button(l,"হ্যালো গুরু চালু (experimental)",()->start(WAKE));
+            button(l,"Stop microphone",()->{if(VoiceService.current!=null)VoiceService.current.stopSelf();status.setText("Microphone stopped.");});
+            button(l,"Floating mic & screen controls",()->startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+            status=new TextView(this);status.setText("Try: ইউটিউব খোলো, গুগলে খোঁজো বিড়াল, স্ক্রল নিচে, পিছনে যাও।\nWake word: হ্যালো গুরু / Hello Guru. Requires an installed on-device speech model.\nVoice recognition may use your Android speech provider when on-device mode is unavailable. No Guru server or paid API.");status.setTextSize(15);l.addView(status);
+            ScrollView scroll=new ScrollView(this);scroll.addView(l);setContentView(scroll);
+           }
+           void button(LinearLayout l,String s,Runnable r){Button b=new Button(this);b.setText(s);b.setAllCaps(false);l.addView(b);b.setOnClickListener(v->r.run());}
+           void start(String action){
+            if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED){pending=action;requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},1);return;}
+            startForegroundService(new Intent(this,VoiceService.class).setAction(action));status.setText("Microphone requested. Stop it anytime from the notification.");
+            if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},2);
+           }
+           @Override public void onRequestPermissionsResult(int r,String[] p,int[] g){super.onRequestPermissionsResult(r,p,g);if(r==1&&g.length>0&&g[0]==PackageManager.PERMISSION_GRANTED&&pending!=null){String a=pending;pending=null;start(a);}}
+          }
+          GURU_EOF
+          mkdir -p "app/src/main/java/com/framecraft/guruai"
+          cat > 'app/src/main/java/com/framecraft/guruai/VoiceService.java' <<'GURU_EOF'
+          package com.framecraft.guruai;
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.speech.*;
+          import android.speech.tts.TextToSpeech;
+          import android.widget.Toast;
+          import java.util.*;
+          
+          public class VoiceService extends Service implements RecognitionListener {
+           static VoiceService current;
+           final Handler h=new Handler(Looper.getMainLooper());
+           SpeechRecognizer recognizer; TextToSpeech tts; boolean wake=false, waiting=false, active=false, ttsReady=false; int failures=0;
+           String lang(){return getSharedPreferences("prefs",0).getString("lang","bn-IN");}
+           @Override public void onCreate(){super.onCreate();current=this;tts=new TextToSpeech(this,s->{ttsReady=s==TextToSpeech.SUCCESS;});}
+           @Override public IBinder onBind(Intent i){return null;}
+           void notification(){
+            NotificationManager n=getSystemService(NotificationManager.class);n.createNotificationChannel(new NotificationChannel("voice","Guru AI microphone",NotificationManager.IMPORTANCE_LOW));
+            PendingIntent stop=PendingIntent.getService(this,1,new Intent(this,VoiceService.class).setAction(MainActivity.STOP),PendingIntent.FLAG_IMMUTABLE);
+            PendingIntent open=PendingIntent.getActivity(this,2,new Intent(this,MainActivity.class),PendingIntent.FLAG_IMMUTABLE);
+            startForeground(1,new Notification.Builder(this,"voice").setContentTitle("Guru AI microphone").setContentText(wake?"Experimental wake listening":"Listening for a command").setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentIntent(open).addAction(new Notification.Action.Builder(null,"Stop",stop).build()).setOngoing(true).build());
+           }
+           @Override public int onStartCommand(Intent i,int flags,int id){
+            String action=i==null?MainActivity.STOP:i.getAction();if(MainActivity.STOP.equals(action)){stopSelf();return START_NOT_STICKY;}
+            if(MainActivity.WAKE.equals(action)){if(!SpeechRecognizer.isOnDeviceRecognitionAvailable(this)){toast("On-device speech unavailable. Use the mic button instead.");stopSelf();return START_NOT_STICKY;}wake=true;waiting=true;}
+            else waiting=false;
+            notification();resetRecognizer();listen();return START_NOT_STICKY;
+           }
+           void resetRecognizer(){h.removeCallbacksAndMessages(null);if(recognizer!=null){recognizer.cancel();recognizer.destroy();recognizer=null;}active=false;}
+           void manual(){waiting=false;resetRecognizer();listen();}
+           void listen(){
+            if(active)return;
+            try{
+             if(recognizer==null){recognizer=SpeechRecognizer.isOnDeviceRecognitionAvailable(this)?SpeechRecognizer.createOnDeviceSpeechRecognizer(this):SpeechRecognizer.createSpeechRecognizer(this);recognizer.setRecognitionListener(this);}
+             Intent i=new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,RecognizerIntent.LANGUAGE_MODEL_FREE_FORM).putExtra(RecognizerIntent.EXTRA_LANGUAGE,lang()).putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE,true);
+             active=true;recognizer.startListening(i);
+            }catch(Exception e){active=false;toast("Speech recognition unavailable");stopSelf();}
+           }
+           void again(long delay){if(wake){h.postDelayed(this::listen,delay);}else h.postDelayed(this::stopSelf,2200);}
+           void toast(String s){Toast.makeText(this,s,Toast.LENGTH_SHORT).show();}
+           void say(String s){toast(s);if(ttsReady){tts.setLanguage(Locale.forLanguageTag(lang()));tts.speak(s,TextToSpeech.QUEUE_FLUSH,null,"reply");}}
+           @Override public void onResults(Bundle b){active=false;failures=0;ArrayList<String> a=b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);if(a==null||a.isEmpty()){again(700);return;}String s=a.get(0).toLowerCase(Locale.ROOT).trim();
+            if(wake&&waiting){if(s.contains("হ্যালো গুরু")||s.contains("হ্যালো গুর")||s.contains("hello guru")||s.contains("hey guru")){waiting=false;say("বলুন");again(1500);}else again(700);return;}
+            command(s);waiting=wake;again(2400);
+           }
+           void command(String s){
+            ControlService c=ControlService.current;
+            try{
+             if(s.contains("scroll down")||s.contains("স্ক্রল নিচে")||s.contains("নিচে স্ক্রল")){say(c!=null&&c.swipe(true)?"ঠিক আছে":"Enable screen controls");return;}
+             if(s.contains("scroll up")||s.contains("স্ক্রল উপরে")||s.contains("উপরে স্ক্রল")){say(c!=null&&c.swipe(false)?"ঠিক আছে":"Enable screen controls");return;}
+             if(s.equals("back")||s.contains("পিছনে যাও")){say(c!=null&&c.performGlobalAction(AccessibilityServiceCompat.BACK)?"ঠিক আছে":"Enable screen controls");return;}
+             if(s.equals("home")||s.contains("হোমে যাও")){say(c!=null&&c.performGlobalAction(AccessibilityServiceCompat.HOME)?"ঠিক আছে":"Enable screen controls");return;}
+             if(s.startsWith("click ")||s.startsWith("ক্লিক ")){String label=s.substring(s.indexOf(' ')+1).trim();if(Arrays.asList("search","menu","play","pause","close","settings","সার্চ","মেনু","বন্ধ করুন").contains(label)){say(c!=null&&c.click(label)?"ঠিক আছে":"Button not found");}else say("এই বোতামটি নিজে চাপুন");return;}
+             if(s.startsWith("search ")||s.startsWith("গুগলে খোঁজো ")||s.startsWith("গুগলে খুঁজো ")){String q=s.startsWith("search ")?s.substring(7):s.substring(s.indexOf(' ',s.indexOf(' ')+1)+1);open(new Intent(Intent.ACTION_VIEW,Uri.parse("https://www.google.com/search?q="+Uri.encode(q))));say("ঠিক আছে");return;}
+             if(s.contains("সেটিংস")||s.equals("open settings")){open(new Intent(android.provider.Settings.ACTION_SETTINGS));return;}
+             if(s.contains("খোলো")||s.contains("খুলে দাও")||s.startsWith("open ")){
+              String q=s.replace("খুলে দাও","").replace("খোলো","").replace("open ","").trim();
+              if(q.contains("ইউটিউব"))q="youtube";else if(q.contains("হোয়াটসঅ্যাপ")||q.contains("হোয়াটসআপ"))q="whatsapp";else if(q.contains("ফেসবুক"))q="facebook";else if(q.contains("ক্রোম"))q="chrome";else if(q.contains("ক্যামেরা"))q="camera";
+              Intent launcher=new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+              for(ResolveInfo ri:getPackageManager().queryIntentActivities(launcher,0)){String label=ri.loadLabel(getPackageManager()).toString().toLowerCase(Locale.ROOT);if(!q.isEmpty()&&(label.equals(q)||label.startsWith(q))){Intent launch=new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setClassName(ri.activityInfo.packageName,ri.activityInfo.name);open(launch);say("ঠিক আছে");return;}}say("App not found");return;
+             }
+             say("কমান্ডটি বুঝতে পারিনি");
+            }catch(Exception e){say("কাজটি করা যায়নি");}
+           }
+           void open(Intent i){i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);if(ControlService.current!=null)ControlService.current.startActivity(i);else startActivity(i);}
+           @Override public void onError(int e){active=false;if(++failures>=5||(!wake)){toast("Speech unavailable or not heard. Try the mic again.");stopSelf();return;}again(2000);}
+           @Override public void onReadyForSpeech(Bundle b){}
+           @Override public void onBeginningOfSpeech(){}
+           @Override public void onRmsChanged(float r){}
+           @Override public void onBufferReceived(byte[] b){}
+           @Override public void onEndOfSpeech(){}
+           @Override public void onPartialResults(Bundle b){}
+           @Override public void onEvent(int e,Bundle b){}
+           @Override public void onDestroy(){resetRecognizer();if(tts!=null)tts.shutdown();current=null;stopForeground(STOP_FOREGROUND_REMOVE);super.onDestroy();}
+          }
+          class AccessibilityServiceCompat {static final int BACK=android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK, HOME=android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME;}
+          GURU_EOF
+          mkdir -p "app/src/main/res/xml"
+          cat > 'app/src/main/res/xml/accessibility.xml' <<'GURU_EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+           android:accessibilityEventTypes="typeWindowStateChanged"
+           android:accessibilityFeedbackType="feedbackGeneric"
+           android:canRetrieveWindowContent="true"
+           android:canPerformGestures="true"
+           android:notificationTimeout="100"/>
+          GURU_EOF
+          mkdir -p "."
+          cat > 'build.gradle' <<'GURU_EOF'
+          plugins { id 'com.android.application' version '8.7.3' apply false }
+          GURU_EOF
+          mkdir -p "."
+          cat > 'settings.gradle' <<'GURU_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+          rootProject.name = 'GuruAI'
+          include ':app'
+          GURU_EOF
+      - name: Build APK
+        working-directory: guru-project
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;34.0.0"
+          gradle --no-daemon assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Guru-AI-Free-APK
+          path: guru-project/app/build/outputs/apk/debug/app-debug.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Guru-AI-source
+          path: |
+            guru-project/*.gradle
+            guru-project/app/build.gradle
+            guru-project/app/src/**
