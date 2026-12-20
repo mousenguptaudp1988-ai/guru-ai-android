@@ -105,10 +105,10 @@ jobs:
           
           public class MainActivity extends Activity {
            static final String LISTEN="com.framecraft.guruai.LISTEN", WAKE="com.framecraft.guruai.WAKE", STOP="com.framecraft.guruai.STOP";
-           String pending;
+           String pending; boolean fromOverlay;
            TextView status;
-           @Override public void onCreate(Bundle b){super.onCreate(b); show(); if(getIntent().getBooleanExtra("listen",false)) start(LISTEN);}
-           @Override protected void onNewIntent(Intent i){super.onNewIntent(i);setIntent(i);if(i.getBooleanExtra("listen",false))start(LISTEN);}
+           @Override public void onCreate(Bundle b){super.onCreate(b); show(); if(getIntent().getBooleanExtra("listen",false)) { fromOverlay=true; start(LISTEN); }}
+           @Override protected void onNewIntent(Intent i){super.onNewIntent(i);setIntent(i);if(i.getBooleanExtra("listen",false)){fromOverlay=true;start(LISTEN);}}
            void show(){
             LinearLayout l=new LinearLayout(this);l.setOrientation(1);l.setPadding(32,64,32,32);l.setBackgroundColor(Color.rgb(245,248,253));
             TextView title=new TextView(this);title.setText("Guru AI");title.setTextSize(34);title.setTextColor(0xff163b75);l.addView(title);
@@ -128,8 +128,9 @@ jobs:
             if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED){pending=action;requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},1);return;}
             startForegroundService(new Intent(this,VoiceService.class).setAction(action));status.setText("Microphone requested. Stop it anytime from the notification.");
             if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},2);
+            else if(fromOverlay){fromOverlay=false;new Handler(Looper.getMainLooper()).postDelayed(()->moveTaskToBack(true),600);}
            }
-           @Override public void onRequestPermissionsResult(int r,String[] p,int[] g){super.onRequestPermissionsResult(r,p,g);if(r==1&&g.length>0&&g[0]==PackageManager.PERMISSION_GRANTED&&pending!=null){String a=pending;pending=null;start(a);}}
+           @Override public void onRequestPermissionsResult(int r,String[] p,int[] g){super.onRequestPermissionsResult(r,p,g);if(r==1&&g.length>0&&g[0]==PackageManager.PERMISSION_GRANTED&&pending!=null){String a=pending;pending=null;start(a);}else if(r==2&&fromOverlay){fromOverlay=false;new Handler(Looper.getMainLooper()).postDelayed(()->moveTaskToBack(true),600);}}
           }
           GURU_EOF
           mkdir -p "app/src/main/java/com/framecraft/guruai"
@@ -233,6 +234,8 @@ jobs:
           rootProject.name = 'GuruAI'
           include ':app'
           GURU_EOF
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
       - name: Build APK
         working-directory: guru-project
         run: |
